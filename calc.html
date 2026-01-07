@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Budget Logic Tree</title>
+  <style>
+    /* Web 1.0: black & white, browser default monospace (NOT Courier) */
+    body { margin: 16px; background: #fff; color: #000; font-family: monospace; }
+    h1 { font-size: 16px; margin: 0 0 10px 0; font-weight: bold; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border: 1px solid #000; padding: 6px 8px; vertical-align: top; }
+    th { text-align: left; }
+    .section { font-weight: bold; background: #fff; }
+    .muted { color: #000; }
+    .nowrap { white-space: nowrap; }
+    .small { font-size: 12px; }
+    .calc { white-space: pre-wrap; }
+    .neg { color: #c00; } /* negatives in red */
+    input[type="number"] { width: 140px; font-family: monospace; }
+    .radios label { margin-right: 10px; white-space: nowrap; }
+    .box { border: 1px solid #000; padding: 8px; margin: 10px 0; }
+    .mono { font-family: monospace; }
+    .right { text-align: right; }
+    .center { text-align: center; }
+    .tight td { padding-top: 4px; padding-bottom: 4px; }
+    .line { border-top: 1px solid #000; margin: 10px 0; }
+    .tag { padding: 0 4px; border: 1px solid #000; }
+    .tag.ok { background: #0f0; color: #000; }
+    .tag.err { background: #f00; color: #fff; }
+    textarea.json-output { 
+      width: 100%; 
+      font-family: monospace; 
+      font-size: 12px; 
+      padding: 8px; 
+      border: 1px solid #000; 
+      margin-top: 10px;
+      resize: vertical;
+    }
+  </style>
+</head>
+<body>
+  <h1>Budget Logic Tree (User / Contract Credits + Balance Billing)</h1>
+
+  <div class="box">
+    <div class="small">
+      Inputs (edit values; results update immediately). Accounting format: negatives are <span class="neg">(red)</span>.
+    </div>
+
+    <table class="tight">
+      <tr>
+        <th class="section" colspan="4">INPUTS</th>
+      </tr>
+
+      <tr>
+        <td class="nowrap"><b>AMT_ORDER_TOTAL</b></td>
+        <td><input id="amtOrderTotal" type="number" step="0.01" min="0" value="100.00" /></td>
+        <td class="nowrap"><b>AMT_USER_BALANCE</b></td>
+        <td><input id="amtUserBalance" type="number" step="0.01" value="30.00" /></td>
+      </tr>
+
+      <tr>
+        <td class="nowrap"><b>AMT_CONTRACT_BALANCE</b></td>
+        <td><input id="amtContractBalance" type="number" step="0.01" value="80.00" /></td>
+        <td class="nowrap"><b>Notes</b></td>
+        <td class="small">All amounts in same currency units.</td>
+      </tr>
+
+      <tr>
+        <td class="nowrap"><b>USER_UNCAPPED_SPENDING</b></td>
+        <td class="radios">
+          <label><input type="radio" name="userUncapped" value="true" /> TRUE</label>
+          <label><input type="radio" name="userUncapped" value="false" checked /> FALSE</label>
+        </td>
+
+        <td class="nowrap"><b>CONTRACT_UNCAPPED_SPENDING</b></td>
+        <td class="radios">
+          <label><input type="radio" name="contractUncapped" value="true" /> TRUE</label>
+          <label><input type="radio" name="contractUncapped" value="false" checked /> FALSE</label>
+        </td>
+      </tr>
+
+      <tr>
+        <td class="nowrap"><b>CONTRACT_BALANCE_BILLING</b></td>
+        <td class="radios">
+          <label><input type="radio" name="balanceBilling" value="true" checked /> TRUE</label>
+          <label><input type="radio" name="balanceBilling" value="false" /> FALSE</label>
+        </td>
+        <td class="nowrap"><b>Comparison rule</b></td>
+        <td class="small">Uses <b>&ge;</b> for “enough credit”.</td>
+      </tr>
+    </table>
+
+    <div class="small" style="margin-top: 10px;"><b>INPUTS JSON:</b></div>
+    <textarea id="inputsJson" class="json-output" rows="8" readonly></textarea>
+  </div>
+
+  <table id="treeTable" class="tight">
+    <tr>
+      <th class="section" colspan="5">LOGIC TREE (evaluated top-down)</th>
+    </tr>
+    <tr>
+      <th class="nowrap">Step</th>
+      <th>Condition / Action</th>
+      <th class="center nowrap">Result</th>
+      <th class="nowrap">Next</th>
+      <th>Notes / Calc</th>
+    </tr>
+
+    <tbody id="treeBody"></tbody>
+
+    <tr>
+      <th class="section" colspan="5">OUTPUTS</th>
+    </tr>
+    <tbody id="outBody"></tbody>
+  </table>
+
+  <div class="box">
+    <div class="small"><b>OUTPUTS JSON:</b></div>
+    <textarea id="outputsJson" class="json-output" rows="12" readonly></textarea>
+  </div>
+
+  <script>
+    // ---------- helpers ----------
+    function getRadioBool(name) {
+      const el = document.querySelector(`input[name="${name}"]:checked`);
+      return el ? el.value === "true" : false;
+    }
+
+    function getNum(id) {
+      const v = document.getElementById(id).value;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    }
+
+    // Accounting format: 1,234.56 ; negatives in red parentheses.
+    function fmtMoney(n) {
+      const abs = Math.abs(n);
+      const s = abs.toLocaleString(undefined, {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      });
+      if (n < 0) return `<span class="neg">(${s})</span>`;
+      return s;
+    }
+
+    function yn(b) { return b ? "TRUE" : "FALSE"; }
+
+    function row(step, desc, result, next, notes) {
+      return `
+        <tr>
+          <td class="nowrap">${step}</td>
+          <td>${desc}</td>
+          <td class="center nowrap">${result}</td>
+          <td class="nowrap">${next}</td>
+          <td class="calc">${notes || ""}</td>
+        </tr>
+      `;
+    }
+
+    function outRow(label, value, note) {
+      return `
+        <tr>
+          <td class="nowrap"><b>${label}</b></td>
+          <td class="right nowrap">${value}</td>
+          <td colspan="3" class="small">${note || ""}</td>
+        </tr>
+      `;
+    }
+
+    // ---------- core evaluation ----------
+    function evaluate() {
+      const AMT_ORDER_TOTAL = getNum("amtOrderTotal");
+      const AMT_USER_BALANCE = getNum("amtUserBalance");
+      const AMT_CONTRACT_BALANCE = getNum("amtContractBalance");
+
+      const USER_UNCAPPED_SPENDING = getRadioBool("userUncapped");
+      const CONTRACT_UNCAPPED_SPENDING = getRadioBool("contractUncapped");
+      const CONTRACT_BALANCE_BILLING = getRadioBool("balanceBilling");
+
+      // Variables we will compute
+      let AMT_USER_DIRECT_BILL = 0;
+      let AMT_GROUP_BILL = 0;
+
+      // Execution outputs
+      let AMT_DEBIT_USER = 0;
+      let AMT_DEBIT_CONTRACT = 0;
+      let AMT_DIRECT_BILL = 0;
+      let POST_USER_BAL = AMT_USER_BALANCE;
+      let POST_CONTRACT_BAL = AMT_CONTRACT_BALANCE;
+
+      let status = "UNDECIDED";
+      let errorCode = "";
+      let stepsHtml = "";
+
+      // Step trace helpers
+      function tagResult(ok) {
+        return ok ? `<span class="tag ok">OK</span>` : `<span class="tag err">NO</span>`;
+      }
+
+      // ---- Step 1 ----
+      // If user uncapped -> no direct bill, group covers full order, jump to Step 5
+      if (USER_UNCAPPED_SPENDING === true) {
+        AMT_USER_DIRECT_BILL = 0;
+        AMT_GROUP_BILL = AMT_ORDER_TOTAL;
+        stepsHtml += row(
+          "1",
+          "DOES THE USER HAVE UNCAPPED SPENDING?",
+          tagResult(true),
+          "5",
+          `USER_UNCAPPED_SPENDING = ${yn(USER_UNCAPPED_SPENDING)}\n` +
+          `Set AMT_USER_DIRECT_BILL = ${fmtMoney(AMT_USER_DIRECT_BILL)}\n` +
+          `Set AMT_GROUP_BILL = ${fmtMoney(AMT_GROUP_BILL)}`
+        );
+      } else {
+        stepsHtml += row(
+          "1",
+          "DOES THE USER HAVE UNCAPPED SPENDING?",
+          tagResult(false),
+          "2",
+          `USER_UNCAPPED_SPENDING = ${yn(USER_UNCAPPED_SPENDING)}`
+        );
+
+        // ---- Step 2 ----
+        const userEnough = AMT_USER_BALANCE >= AMT_ORDER_TOTAL;
+        if (userEnough) {
+          AMT_USER_DIRECT_BILL = 0;
+          AMT_GROUP_BILL = AMT_ORDER_TOTAL;
+          stepsHtml += row(
+            "2",
+            "DOES THE USER HAVE ENOUGH USER BALANCE CREDIT?",
+            tagResult(true),
+            "5",
+            `Check: AMT_USER_BALANCE >= AMT_ORDER_TOTAL\n` +
+            `${fmtMoney(AMT_USER_BALANCE)} >= ${fmtMoney(AMT_ORDER_TOTAL)}\n` +
+            `Set AMT_USER_DIRECT_BILL = ${fmtMoney(AMT_USER_DIRECT_BILL)}\n` +
+            `Set AMT_GROUP_BILL = ${fmtMoney(AMT_GROUP_BILL)}`
+          );
+        } else {
+          stepsHtml += row(
+            "2",
+            "DOES THE USER HAVE ENOUGH USER BALANCE CREDIT?",
+            tagResult(false),
+            "3",
+            `Check: AMT_USER_BALANCE >= AMT_ORDER_TOTAL\n` +
+            `${fmtMoney(AMT_USER_BALANCE)} >= ${fmtMoney(AMT_ORDER_TOTAL)}  (FALSE)`
+          );
+
+          // ---- Step 3 ----
+          if (CONTRACT_BALANCE_BILLING) {
+            stepsHtml += row(
+              "3",
+              "IS BALANCE BILLING ENABLED FOR THE CONTRACT?",
+              tagResult(true),
+              "4",
+              `CONTRACT_BALANCE_BILLING = ${yn(CONTRACT_BALANCE_BILLING)}`
+            );
+
+            // ---- Step 4 ----
+            AMT_USER_DIRECT_BILL = AMT_ORDER_TOTAL - AMT_USER_BALANCE;
+            // Group bill equals what user credit can cover (i.e., min(balance, order))
+            AMT_GROUP_BILL = AMT_ORDER_TOTAL - AMT_USER_DIRECT_BILL;
+
+            stepsHtml += row(
+              "4",
+              "CALCULATE SPLIT (group bill vs direct bill)",
+              `<span class="tag ok">OK</span>`,
+              "5",
+              `AMT_USER_DIRECT_BILL = AMT_ORDER_TOTAL - AMT_USER_BALANCE\n` +
+              `${fmtMoney(AMT_ORDER_TOTAL)} - ${fmtMoney(AMT_USER_BALANCE)} = ${fmtMoney(AMT_USER_DIRECT_BILL)}\n\n` +
+              `AMT_GROUP_BILL = AMT_ORDER_TOTAL - AMT_USER_DIRECT_BILL\n` +
+              `${fmtMoney(AMT_ORDER_TOTAL)} - ${fmtMoney(AMT_USER_DIRECT_BILL)} = ${fmtMoney(AMT_GROUP_BILL)}`
+            );
+          } else {
+            // Balance billing NOT enabled -> user credit error
+            stepsHtml += row(
+              "3",
+              "IS BALANCE BILLING ENABLED FOR THE CONTRACT?",
+              tagResult(false),
+              "9",
+              `CONTRACT_BALANCE_BILLING = ${yn(CONTRACT_BALANCE_BILLING)}\n` +
+              `User shortfall cannot be billed directly.`
+            );
+
+            status = "ERROR";
+            errorCode = "USER_CREDIT_EXCEEDED";
+          }
+        }
+      }
+
+      // If already in error from Step 3 path, we still render remaining steps as not reached.
+      // Continue only if no error so far:
+      if (status !== "ERROR") {
+        // ---- Step 5 ----
+        if (CONTRACT_UNCAPPED_SPENDING) {
+          stepsHtml += row(
+            "5",
+            "DOES THE GROUP/CONTRACT HAVE UNCAPPED SPENDING?",
+            tagResult(true),
+            "7",
+            `CONTRACT_UNCAPPED_SPENDING = ${yn(CONTRACT_UNCAPPED_SPENDING)}\n` +
+            `Skip contract balance check.`
+          );
+        } else {
+          stepsHtml += row(
+            "5",
+            "DOES THE GROUP/CONTRACT HAVE UNCAPPED SPENDING?",
+            tagResult(false),
+            "6",
+            `CONTRACT_UNCAPPED_SPENDING = ${yn(CONTRACT_UNCAPPED_SPENDING)}`
+          );
+
+          // ---- Step 6 ----
+          const groupEnough = AMT_CONTRACT_BALANCE >= AMT_GROUP_BILL;
+          if (groupEnough) {
+            stepsHtml += row(
+              "6",
+              "DOES THE GROUP HAVE ENOUGH CREDIT?",
+              tagResult(true),
+              "7",
+              `Check: AMT_CONTRACT_BALANCE >= AMT_GROUP_BILL\n` +
+              `${fmtMoney(AMT_CONTRACT_BALANCE)} >= ${fmtMoney(AMT_GROUP_BILL)}`
+            );
+          } else {
+            stepsHtml += row(
+              "6",
+              "DOES THE GROUP HAVE ENOUGH CREDIT?",
+              tagResult(false),
+              "8",
+              `Check: AMT_CONTRACT_BALANCE >= AMT_GROUP_BILL\n` +
+              `${fmtMoney(AMT_CONTRACT_BALANCE)} >= ${fmtMoney(AMT_GROUP_BILL)}  (FALSE)`
+            );
+
+            status = "ERROR";
+            errorCode = "ORG_CREDIT_EXCEEDED";
+          }
+        }
+      }
+
+      // ---- Step 7 / 8 / 9 / 10 ----
+      if (status === "ERROR") {
+        // Determine which error message
+        if (errorCode === "ORG_CREDIT_EXCEEDED") {
+          stepsHtml += row("8", "Error", `<span class="tag err">STOP</span>`, "-", "The purchase exceeds the organization's purchase credit.");
+          stepsHtml += row("10", "Success", "-", "-", "Not reached.");
+        } else if (errorCode === "USER_CREDIT_EXCEEDED") {
+          stepsHtml += row("9", "Error", `<span class="tag err">STOP</span>`, "-", "The purchase exceeds the user's individual purchase credit.");
+          stepsHtml += row("10", "Success", "-", "-", "Not reached.");
+        } else {
+          stepsHtml += row("9", "Error", `<span class="tag err">STOP</span>`, "-", "Unknown error.");
+          stepsHtml += row("10", "Success", "-", "-", "Not reached.");
+        }
+      } else {
+        // Step 7: execute calculations
+        // Amount to debit user credit is the portion of order covered by user balance, if user is capped.
+        // For uncapped user: debit user = 0.
+        // For capped user:
+        //   - if balance billing happened, group bill equals user balance portion; debit user is that portion.
+        //   - if user covered fully, debit user is full order.
+        if (USER_UNCAPPED_SPENDING) {
+          AMT_DEBIT_USER = 0;
+        } else {
+          AMT_DEBIT_USER = Math.min(AMT_USER_BALANCE, AMT_ORDER_TOTAL);
+        }
+
+        // Debit contract equals group bill unless contract uncapped (still "debit" conceptually, but balance doesn't decrease)
+        AMT_DEBIT_CONTRACT = AMT_GROUP_BILL;
+
+        // Direct bill equals AMT_USER_DIRECT_BILL
+        AMT_DIRECT_BILL = AMT_USER_DIRECT_BILL;
+
+        // Post balances: only reduce if capped
+        POST_USER_BAL = USER_UNCAPPED_SPENDING ? AMT_USER_BALANCE : (AMT_USER_BALANCE - AMT_DEBIT_USER);
+        POST_CONTRACT_BAL = CONTRACT_UNCAPPED_SPENDING ? AMT_CONTRACT_BALANCE : (AMT_CONTRACT_BALANCE - AMT_DEBIT_CONTRACT);
+
+        stepsHtml += row(
+          "7",
+          "EXECUTE TRANSACTION CALCULATIONS",
+          `<span class="tag ok">OK</span>`,
+          "10",
+          `amount_to_debit_user = ${fmtMoney(AMT_DEBIT_USER)}\n` +
+          `amount_to_debit_contract = ${fmtMoney(AMT_DEBIT_CONTRACT)}\n` +
+          `amount_to_direct_bill = ${fmtMoney(AMT_DIRECT_BILL)}\n` +
+          `post_user_balance = ${fmtMoney(POST_USER_BAL)}\n` +
+          `post_contract_balance = ${fmtMoney(POST_CONTRACT_BAL)}`
+        );
+
+        stepsHtml += row("10", "Success", `<span class="tag ok">OK</span>`, "-", "Approved.");
+        status = "SUCCESS";
+      }
+
+      // Render tree
+      document.getElementById("treeBody").innerHTML = stepsHtml;
+
+      // Outputs table body
+      const out = [];
+      out.push(outRow("AMT_ORDER_TOTAL", fmtMoney(AMT_ORDER_TOTAL), ""));
+      out.push(outRow("AMT_GROUP_BILL", fmtMoney(AMT_GROUP_BILL), "What the contract/group is responsible for (may be full order or a partial coverage)."));
+      out.push(outRow("AMT_USER_DIRECT_BILL", fmtMoney(AMT_USER_DIRECT_BILL), "What is billed directly to the user if balance billing applies."));
+      out.push(outRow("DEBIT_USER_CREDIT", fmtMoney(AMT_DEBIT_USER), USER_UNCAPPED_SPENDING ? "User uncapped: no credit debited." : "Debits up to the user balance, capped by order total."));
+      out.push(outRow("DEBIT_CONTRACT_CREDIT", fmtMoney(AMT_DEBIT_CONTRACT), CONTRACT_UNCAPPED_SPENDING ? "Contract uncapped: balance not reduced." : "Contract balance decreases by group bill."));
+      out.push(outRow("POST_USER_BALANCE", fmtMoney(POST_USER_BAL), ""));
+      out.push(outRow("POST_CONTRACT_BALANCE", fmtMoney(POST_CONTRACT_BAL), ""));
+      out.push(outRow("STATUS", `<b>${status}</b>`, status === "ERROR" ? `Error code: <b>${errorCode}</b>` : ""));
+
+      document.getElementById("outBody").innerHTML = out.join("");
+
+      // Generate inputs JSON
+      const inputsJson = {
+        AMT_ORDER_TOTAL: AMT_ORDER_TOTAL,
+        AMT_USER_BALANCE: AMT_USER_BALANCE,
+        AMT_CONTRACT_BALANCE: AMT_CONTRACT_BALANCE,
+        USER_UNCAPPED_SPENDING: USER_UNCAPPED_SPENDING,
+        CONTRACT_UNCAPPED_SPENDING: CONTRACT_UNCAPPED_SPENDING,
+        CONTRACT_BALANCE_BILLING: CONTRACT_BALANCE_BILLING
+      };
+      document.getElementById("inputsJson").value = JSON.stringify(inputsJson, null, 2);
+
+      // Generate outputs JSON
+      const outputsJson = {
+        AMT_ORDER_TOTAL: AMT_ORDER_TOTAL,
+        AMT_GROUP_BILL: AMT_GROUP_BILL,
+        AMT_USER_DIRECT_BILL: AMT_USER_DIRECT_BILL,
+        DEBIT_USER_CREDIT: AMT_DEBIT_USER,
+        DEBIT_CONTRACT_CREDIT: AMT_DEBIT_CONTRACT,
+        POST_USER_BALANCE: POST_USER_BAL,
+        POST_CONTRACT_BALANCE: POST_CONTRACT_BAL,
+        STATUS: status,
+        ERROR_CODE: errorCode || null
+      };
+      document.getElementById("outputsJson").value = JSON.stringify(outputsJson, null, 2);
+    }
+
+    // ---------- wire up ----------
+    function bindAll() {
+      const ids = ["amtOrderTotal", "amtUserBalance", "amtContractBalance"];
+      ids.forEach(id => document.getElementById(id).addEventListener("input", evaluate));
+
+      ["userUncapped", "contractUncapped", "balanceBilling"].forEach(name => {
+        document.querySelectorAll(`input[name="${name}"]`).forEach(r => {
+          r.addEventListener("change", evaluate);
+        });
+      });
+
+      evaluate();
+    }
+
+    bindAll();
+  </script>
+</body>
+</html>
